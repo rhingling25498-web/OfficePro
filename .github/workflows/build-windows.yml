@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Get source code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Node.js
@@ -22,53 +22,60 @@ jobs:
         with:
           node-version: 22
 
-      - name: Find OfficePro project automatically
+      - name: Extract ZIP and find project
         id: locate
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter package.json -Recurse -File |
-            Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' }
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_WORKSPACE
+          $dest = Join-Path $env:RUNNER_TEMP "officepro-extracted"
+          New-Item -ItemType Directory -Force $dest | Out-Null
 
-          $projects = @()
+          $zips = Get-ChildItem $repo -Filter *.zip -Recurse -File |
+            Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
 
-          foreach ($file in $files) {
-            try {
-              $pkg = Get-Content $file.FullName -Raw | ConvertFrom-Json
-              if ($pkg.scripts.'dist:win') {
-                $projects += [PSCustomObject]@{
-                  File = $file
-                  Package = $pkg
+          $i = 0
+          foreach ($zip in $zips) {
+            $i++
+            $folder = Join-Path $dest "archive-$i"
+            New-Item -ItemType Directory -Force $folder | Out-Null
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $folder -Force
+          }
+
+          $found = @()
+          foreach ($root in @($repo, $dest)) {
+            $packages = Get-ChildItem $root -Filter package.json -Recurse -File |
+              Where-Object { $_.FullName -notmatch '[\\/](\.git|node_modules)[\\/]' }
+
+            foreach ($file in $packages) {
+              try {
+                $pkg = Get-Content $file.FullName -Raw | ConvertFrom-Json
+                if ($pkg.scripts.'dist:win') {
+                  $found += [PSCustomObject]@{
+                    Path = $file.DirectoryName
+                    Name = $pkg.name
+                  }
                 }
-              }
-            } catch {
-              Write-Host "Skipping invalid package.json: $($file.FullName)"
+              } catch {}
             }
           }
 
-          if ($projects.Count -eq 0) {
-            Write-Error "Cannot find package.json with a dist:win script."
-            exit 1
+          if ($found.Count -eq 0) {
+            throw "No package.json with dist:win script found. Check the uploaded ZIP."
           }
 
-          $project = $projects | Where-Object {
-            $_.Package.name -eq "officepro"
+          $project = $found | Where-Object {
+            $_.Name -eq "officepro-school-office"
           } | Select-Object -First 1
 
           if (-not $project) {
-            $project = $projects | Select-Object -First 1
+            $project = $found | Select-Object -First 1
           }
 
-          $dir = $project.File.DirectoryName
-          $relative = [IO.Path]::GetRelativePath(
-            $env:GITHUB_WORKSPACE,
-            $dir
-          )
+          "project_dir=$($project.Path)" >> $env:GITHUB_OUTPUT
+          Write-Host "Project found: $($project.Path)"
 
-          "project_dir=$relative" >> $env:GITHUB_OUTPUT
-
-          Write-Host "Project found: $dir"
-
-      - name: Install packages
+      - name: Install dependencies
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: npm install
 
@@ -76,7 +83,7 @@ jobs:
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: npm run dist:win
 
-      - name: Upload OfficePro Setup.exe
+      - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
           name: OfficePro-Windows-Installer
