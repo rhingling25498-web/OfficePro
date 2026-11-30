@@ -21,19 +21,65 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: package.json
+
+      - name: Find OfficePro project automatically
+        id: locate
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter package.json -Recurse -File |
+            Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' }
+
+          $projects = @()
+
+          foreach ($file in $files) {
+            try {
+              $pkg = Get-Content $file.FullName -Raw | ConvertFrom-Json
+              if ($pkg.scripts.'dist:win') {
+                $projects += [PSCustomObject]@{
+                  File = $file
+                  Package = $pkg
+                }
+              }
+            } catch {
+              Write-Host "Skipping invalid package.json: $($file.FullName)"
+            }
+          }
+
+          if ($projects.Count -eq 0) {
+            Write-Error "Cannot find package.json with a dist:win script."
+            exit 1
+          }
+
+          $project = $projects | Where-Object {
+            $_.Package.name -eq "officepro"
+          } | Select-Object -First 1
+
+          if (-not $project) {
+            $project = $projects | Select-Object -First 1
+          }
+
+          $dir = $project.File.DirectoryName
+          $relative = [IO.Path]::GetRelativePath(
+            $env:GITHUB_WORKSPACE,
+            $dir
+          )
+
+          "project_dir=$relative" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Project found: $dir"
 
       - name: Install packages
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: npm install
 
       - name: Build Windows installer
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: npm run dist:win
 
       - name: Upload OfficePro Setup.exe
         uses: actions/upload-artifact@v4
         with:
           name: OfficePro-Windows-Installer
-          path: dist/*.exe
+          path: ${{ steps.locate.outputs.project_dir }}/dist/*.exe
           if-no-files-found: error
           retention-days: 14
